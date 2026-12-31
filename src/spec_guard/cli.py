@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from spec_guard.controller import (
+    DEFAULT_DOCKER_IMAGE,
     OrchestratorController,
     build_minimal_env,
     extract_blind_findings,
@@ -183,6 +184,8 @@ def _cmd_review(args: argparse.Namespace) -> int:
         budget=budget,
         lock_file=lock_file,
         verify_commit=not args.skip_commit_check,
+        docker_mode=args.docker,
+        docker_image=args.docker_image,
     )
 
     provider_model_overrides: dict[str, str] = {}
@@ -396,6 +399,8 @@ def _cmd_review(args: argparse.Namespace) -> int:
 
     summary_payload = {
         "tier": tier.value,
+        "execution_mode": "docker" if args.docker else "host",
+        "docker_image": args.docker_image if args.docker else None,
         "spec_name": spec_name,
         "spec_hash": snapshot.spec_hash,
         "final_verdict": final_verdict,
@@ -592,6 +597,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-stage-auth",
         action="store_true",
         help="Do not stage host provider auth into isolated_home (tests only).",
+    )
+    p_rev.add_argument(
+        "--docker",
+        action="store_true",
+        help="Execute external reviewer CLIs inside the hardened Linux Docker container.",
+    )
+    p_rev.add_argument(
+        "--docker-image",
+        default=DEFAULT_DOCKER_IMAGE,
+        help=f"Docker reviewer image tag for --docker mode (default: {DEFAULT_DOCKER_IMAGE}).",
     )
     p_rev.set_defaults(func=_cmd_review)
 

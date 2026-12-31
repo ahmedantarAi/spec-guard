@@ -1,5 +1,6 @@
 services:
   reviewer:
+    image: spec-guard-reviewer:latest
     build:
       context: ..
       dockerfile: docker/Dockerfile.reviewer
@@ -9,16 +10,21 @@ services:
     cap_drop:
       - ALL
     tmpfs:
-      - /home/reviewer/tmp:rw,noexec,nosuid,size=128m
+      - /tmp:rw,nosuid,size=128m
+      - /home/reviewer:rw,nosuid,size=256m,uid=1000,gid=1000
     volumes:
-      # Mount only the sanitized disposable snapshot read-only; never mount the host repo or $HOME.
+      # Mount ONLY the sanitized snapshot (:ro), writable output dir (:rw), and
+      # minimal staged auth-only dir (:ro — only auth.json + clean config.toml,
+      # never host $HOME, history, sessions, Docker socket, or SSH agent).
       - ../.runs/snapshot:/workspace/snapshot:ro
       - ../.runs/out:/workspace/out:rw
+      - ../.runs/auth:/workspace/auth:ro
     environment:
       HOME: /home/reviewer
-      COUNCIL_GUEST: "1"
-      JURY_GUEST: "1"
-      # Explicitly pass ONLY the single provider credential needed at runtime; never inherit host env.
+      COUNCIL_HOME: /home/reviewer/.council
+      CODEX_HOME: /home/reviewer/.codex
+      CLAUDE_CONFIG_DIR: /home/reviewer/.claude
+      # Never set COUNCIL_GUEST or JURY_GUEST here; Council injects them into child CLIs.
     networks:
       - reviewer_net
 

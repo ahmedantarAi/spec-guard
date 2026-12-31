@@ -12,11 +12,18 @@ import pytest
 
 from spec_guard.cli import main as cli_main
 from spec_guard.controller import (
+    DEFAULT_DOCKER_IMAGE,
     DEFAULT_PROVIDER_MODELS,
+    DOCKER_CONTAINER_AUTH_DIR,
+    DOCKER_CONTAINER_OUT_DIR,
+    DOCKER_CONTAINER_SNAPSHOT_DIR,
     OrchestratorController,
+    build_docker_host_env,
+    build_docker_run_command,
     build_minimal_env,
     extract_blind_findings,
     resolve_provider_model,
+    stage_docker_auth_dir,
     stage_provider_auth,
     verify_pinned_council_commit,
 )
@@ -507,3 +514,191 @@ def test_extract_blind_findings_and_triage_markdown(tmp_path: Path) -> None:
     assert "# Executive Triage & Decisions Log" in md
     assert "`BLIND-2`" in md
     assert "HIGH" in md
+
+
+def test_docker_auth_staging_and_hardened_command(tmp_path: Path) -> None:
+    host_home = tmp_path / "host_home"
+    codex_dir = host_home / ".codex"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / "auth.json").write_text('{"access":"ok"}\n', encoding="utf-8")
+    (codex_dir / "history.jsonl").write_text("SECRET_HISTORY\n", encoding="utf-8")
+    (codex_dir / "sessions").mkdir()
+    (codex_dir / "sessions" / "s1.jsonl").write_text("SECRET_SESSION\n", encoding="utf-8")
+
+    staged_codex = stage_docker_auth_dir(
+        "codex",
+        auth_dir=tmp_path / "docker_auth" / "codex",
+        host_home=host_home,
+    )
+    assert (staged_codex / "auth.json").is_file()
+    cfg = (staged_codex / "config.toml").read_text(encoding="utf-8")
+    assert "[windows]" not in cfg
+    assert not (staged_codex / "history.jsonl").exists()
+    assert not (staged_codex / "sessions").exists()
+
+    claude_dir = host_home / ".claude"
+    claude_dir.mkdir(parents=True)
+    (claude_dir / ".credentials.json").write_text('{"claudeAiOauth":{}}\n', encoding="utf-8")
+    (claude_dir / "history.jsonl").write_text("SECRET_CLAUDE_HISTORY\n", encoding="utf-8")
+    staged_claude = stage_docker_auth_dir(
+        "claude",
+        auth_dir=tmp_path / "docker_auth" / "claude",
+        host_home=host_home,
+    )
+    assert (staged_claude / ".credentials.json").is_file()
+    assert not (staged_claude / "history.jsonl").exists()
+
+    with pytest.raises(ValueError, match="not supported in --docker mode"):
+        stage_docker_auth_dir(
+            "gemini",
+            auth_dir=tmp_path / "docker_auth" / "gemini",
+            host_home=host_home,
+        )
+
+    docker_host_env = build_docker_host_env(
+        base_env={
+            "PATH": "/usr/bin",
+            "CANARY_SECRET_TOKEN": "LEAK",
+            "OPENAI_API_KEY": "sk-secret",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "SSH_AUTH_SOCK": "/tmp/agent.sock",
+            "COUNCIL_GUEST": "1",
+            "JURY_GUEST": "1",
+        }
+    )
+    for forbidden in (
+        "CANARY_SECRET_TOKEN",
+        "OPENAI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "SSH_AUTH_SOCK",
+        "COUNCIL_GUEST",
+        "JURY_GUEST",
+    ):
+        assert forbidden not in docker_host_env
+
+    snap_dir = tmp_path / "snap"
+    snap_dir.mkdir()
+    artifacts_dir = tmp_path / "out"
+    artifacts_dir.mkdir()
+    cmd = build_docker_run_command(
+        image=DEFAULT_DOCKER_IMAGE,
+        snapshot_dir=snap_dir,
+        artifacts_dir=artifacts_dir,
+        auth_dir=staged_codex,
+        inner_command=("python3", "/opt/council/skills/council/scripts/runner.py", "review"),
+    )
+    assert cmd[:6] == [
+        "docker",
+        "run",
+        "--rm",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+    ]
+    mount_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "-v"]
+    assert len(mount_args) == 3
+    assert mount_args[0].endswith(f":{DOCKER_CONTAINER_SNAPSHOT_DIR}:ro")
+    assert mount_args[1].endswith(f":{DOCKER_CONTAINER_OUT_DIR}:rw")
+    assert mount_args[2].endswith(f":{DOCKER_CONTAINER_AUTH_DIR}:ro")
+    assert not any("docker.sock" in m for m in mount_args)
+
+    with pytest.raises(ValueError, match="COUNCIL_GUEST"):
+        build_docker_run_command(
+            image=DEFAULT_DOCKER_IMAGE,
+            snapshot_dir=snap_dir,
+            artifacts_dir=artifacts_dir,
+            inner_command=("python3",),
+            allowed_provider_env={"COUNCIL_GUEST": "1"},
+        )
+
+
+def test_docker_controller_plan_and_path_remapping(tmp_path: Path) -> None:
+    snap_dir = tmp_path / "snap"
+    (snap_dir / "specs").mkdir(parents=True)
+    spec = snap_dir / "specs" / "01.md"
+    spec.write_text("# Spec\n", encoding="utf-8")
+    snapshot = SnapshotResult(
+        snapshot_dir=snap_dir,
+        spec_path=spec,
+        spec_hash="abc123",
+        copied_files=("specs/01.md",),
+        gitleaks_checked=True,
+    )
+    ledger = StateLedger(tmp_path / "state.jsonl")
+    artifacts_dir = tmp_path / "artifacts"
+
+    controller = OrchestratorController(
+        budget=BudgetConfig(tier=Tier.T3),
+        lock_file=tmp_path / "review.lock",
+        docker_mode=True,
+        docker_image=DEFAULT_DOCKER_IMAGE,
+    )
+    with pytest.raises(ValueError, match="not supported in --docker mode"):
+        controller.build_review_command(
+            snapshot=snapshot,
+            provider="gemini",
+            round_num=1,
+            ledger=ledger,
+            artifacts_dir=artifacts_dir,
+            confidential=False,
+        )
+
+    plan = controller.build_review_command(
+        snapshot=snapshot,
+        provider="codex",
+        round_num=1,
+        ledger=ledger,
+        artifacts_dir=artifacts_dir,
+        confidential=True,
+    )
+    assert plan.docker_mode is True
+    assert plan.container_out_dir == DOCKER_CONTAINER_OUT_DIR
+    assert plan.command[0] == "python3"
+    assert plan.command[1] == "/opt/council/skills/council/scripts/runner.py"
+    assert "--repo" in plan.command and DOCKER_CONTAINER_SNAPSHOT_DIR in plan.command
+    assert f"{DOCKER_CONTAINER_SNAPSHOT_DIR}/specs/01.md" in plan.command
+    assert f"{DOCKER_CONTAINER_OUT_DIR}/feedback_round_1.md" in plan.command
+
+    # Simulate container runner.py writing to /workspace/out/claudex-abc and printing container path
+    host_run_dir = artifacts_dir / "claudex-abc"
+    host_run_dir.mkdir(parents=True)
+    (host_run_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "provider": "codex",
+                "requested_model": "gpt-5.6-luna",
+                "usage": {"input_tokens": 500, "output_tokens": 100},
+                "elapsed_seconds": 2.0,
+                "response": {
+                    "verdict": "APPROVED",
+                    "summary": "Clean spec.",
+                    "findings": [],
+                    "coverage": ["specs/01.md"],
+                    "limitations": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_proc = subprocess.CompletedProcess(
+        args=list(plan.command),
+        returncode=0,
+        stdout=json.dumps({"artifacts": f"{DOCKER_CONTAINER_OUT_DIR}/claudex-abc"}) + "\n",
+        stderr="",
+    )
+    outcome = controller.parse_review_result(plan, fake_proc)
+    assert outcome.status == "completed"
+    assert outcome.verdict is Verdict.APPROVED
+    assert outcome.artifacts_dir == host_run_dir.resolve()
+    assert outcome.result_path == (host_run_dir / "result.json").resolve()
+
+    # Verify container path traversal in stdout banner is ignored
+    assert (
+        OrchestratorController._remap_artifact_path(
+            "/workspace/out/../../etc/passwd",
+            artifacts_root=artifacts_dir,
+            container_out_dir=DOCKER_CONTAINER_OUT_DIR,
+        )
+        is None
+    )

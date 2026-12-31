@@ -1,36 +1,89 @@
-# Isolated non-root reviewer runtime for Spec-Guard.
-# Eliminates host os.environ inheritance, SSH agent forwarding, and host $HOME access.
+# Isolated non-root Linux reviewer runtime for Spec-Guard.
+# Eliminates host os.environ inheritance, SSH agent forwarding, Docker socket access,
+# and host $HOME / history / session exposure.
 FROM python:3.12-slim
 
 ARG GITLEAKS_VERSION=8.24.2
+ARG NODE_MAJOR=22
+ARG COUNCIL_COMMIT=e254e9cb8c26b9974e1a835d37f5a91e75939c36
+ARG CODEX_NPM_SPEC=@openai/codex
+ARG CLAUDE_NPM_SPEC=@anthropic-ai/claude-code
 
+# IMPORTANT: Never set COUNCIL_GUEST or JURY_GUEST here. Upstream Council aborts
+# if those variables exist when runner.py/ask.py starts; runner.py injects them into
+# its own child provider processes automatically.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONNOUSERSITE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    COUNCIL_GUEST=1 \
-    JURY_GUEST=1
+    COUNCIL_DIR=/opt/council
 
+# Base tools + Node.js LTS
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
+    gnupg \
+    ripgrep \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+       | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+       > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# Install gitleaks for in-container secret gate verification
-RUN curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-    | tar -xz -C /usr/local/bin gitleaks \
-    && chmod +x /usr/local/bin/gitleaks
+# Allow git rev-parse inside the read-only host-mounted snapshot regardless of host UID.
+RUN git config --system safe.directory /workspace/snapshot
 
-# Create unprivileged reviewer user with isolated empty home
-RUN useradd --create-home --home-dir /home/reviewer --shell /bin/sh reviewer \
-    && mkdir -p /workspace/snapshot /workspace/out /home/reviewer/tmp \
+# Install gitleaks for in-container secret gate verification (amd64 / arm64 aware).
+RUN ARCH="$(dpkg --print-architecture)" \
+    && case "$ARCH" in \
+         amd64) GITLEAKS_ARCH="x64" ;; \
+         arm64) GITLEAKS_ARCH="arm64" ;; \
+         *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${GITLEAKS_ARCH}.tar.gz" \
+       | tar -xz -C /usr/local/bin gitleaks \
+    && chmod 0755 /usr/local/bin/gitleaks
+
+# Install OpenAI Codex CLI and Anthropic Claude Code CLI globally.
+RUN npm install -g --no-fund --no-audit "${CODEX_NPM_SPEC}" "${CLAUDE_NPM_SPEC}" \
+    && npm cache clean --force
+
+# Clone and pin chaseai-yt/council to the exact verified commit SHA (never main).
+RUN git init /opt/council \
+    && git -C /opt/council remote add origin https://github.com/chaseai-yt/council.git \
+    && git -C /opt/council fetch --depth 1 origin "${COUNCIL_COMMIT}" \
+    && git -C /opt/council checkout --detach "${COUNCIL_COMMIT}" \
+    && test "$(git -C /opt/council rev-parse HEAD)" = "${COUNCIL_COMMIT}"
+
+# Install editable spec-guard package into system Python.
+COPY pyproject.toml README.md /opt/spec-guard/
+COPY src /opt/spec-guard/src
+RUN pip install --no-cache-dir -e /opt/spec-guard
+
+# Install entrypoint script and normalize Windows CRLF -> LF defensively.
+COPY docker/entrypoint.sh /usr/local/bin/spec-guard-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/spec-guard-entrypoint.sh \
+    && chmod 0755 /usr/local/bin/spec-guard-entrypoint.sh \
+    && git config --system --add safe.directory /opt/council
+
+# Create deterministic unprivileged reviewer user (UID/GID 1000) with isolated home.
+RUN groupadd --gid 1000 reviewer \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/reviewer --shell /bin/sh reviewer \
+    && mkdir -p /workspace/snapshot /workspace/out /workspace/auth /home/reviewer/tmp \
     && chown -R reviewer:reviewer /home/reviewer /workspace/out
 
 USER reviewer
 WORKDIR /workspace/snapshot
 ENV HOME=/home/reviewer \
     TMP=/home/reviewer/tmp \
-    TEMP=/home/reviewer/tmp
+    TEMP=/home/reviewer/tmp \
+    TMPDIR=/home/reviewer/tmp \
+    COUNCIL_HOME=/home/reviewer/.council \
+    CODEX_HOME=/home/reviewer/.codex \
+    CLAUDE_CONFIG_DIR=/home/reviewer/.claude
 
-ENTRYPOINT ["python", "-m", "spec_guard.cli"]
+ENTRYPOINT ["/usr/local/bin/spec-guard-entrypoint.sh"]
+CMD ["python", "-m", "spec_guard.cli", "--help"]

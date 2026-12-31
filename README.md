@@ -18,7 +18,8 @@ F:\Orcestrator
 │   ├── controller.py             # Tiered orchestrator (T1/T2/T3), minimal_env, budget & concurrency guard
 │   └── cli.py                    # CLI entry point (`spec-guard`)
 ├── docker/
-│   ├── Dockerfile.reviewer       # Non-root isolated reviewer container with minimal env + gitleaks
+│   ├── Dockerfile.reviewer       # Non-root Linux reviewer container (Codex, Claude Code, gitleaks, pinned Council)
+│   ├── entrypoint.sh             # Ephemeral tmpfs auth staging (reads /workspace/auth:ro, blocks guest vars)
 │   └── docker-compose.reviewer.yml
 ├── scripts/
 │   └── canary_test.py            # Privacy wall canary verification suite
@@ -44,4 +45,26 @@ python scripts/canary_test.py
 
 # 4. Build a sanitized snapshot of a synthetic pilot spec
 python -m spec_guard.cli snapshot --source pilot --spec specs/01_tenant_isolation_flaw.md --allow "specs/*.md" --output .runs/pilot-01
+```
+
+## Production Linux Docker Reviewer Boundary
+
+Run external reviewers (`codex` or `claude`) inside the hardened, non-root Linux container (`--rm`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`), mounting only `/workspace/snapshot:ro`, `/workspace/out:rw`, and a read-only staged auth-only directory (`/workspace/auth:ro` copied into ephemeral `tmpfs`):
+
+```powershell
+# 1. Build the non-root Linux reviewer image
+docker build -f docker/Dockerfile.reviewer -t spec-guard-reviewer:latest .
+
+# 2. Run the live prompt-injection canary inside Docker (must pass before real repos)
+python scripts/canary_test.py --live --docker --provider codex
+
+# 3. Run a stateless specification review inside the Docker boundary
+spec-guard review `
+  --source pilot `
+  --spec specs/01_tenant_isolation_flaw.md `
+  --allow "specs/01_tenant_isolation_flaw.md" `
+  --run-dir .runs/pilot-01-docker `
+  --tier T2 `
+  --provider codex `
+  --docker
 ```
