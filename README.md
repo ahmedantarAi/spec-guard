@@ -1,14 +1,29 @@
 # Spec-Guard
 
+[![CI](https://github.com/ahmedantarAi/spec-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmedantarAi/spec-guard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 External Python orchestrator and privacy wall around a commit-pinned `chaseai-yt/council` CLI for deterministic, stateless, multi-model specification review.
+
+## Verified Pilot & Docker Canary Results
+
+Validated end-to-end against the synthetic pilot pack (`pilot/specs/`) and hardened Linux Docker reviewer boundary (`spec-guard-reviewer:latest`, pinned `council` commit `e254e9cb8c26b9974e1a835d37f5a91e75939c36`):
+
+- **4/4 planted defects caught** across multi-tenant isolation (`01_tenant_isolation_flaw.md`) and async billing concurrency (`02_async_billing_race.md`) specs.
+- **0 false positives** on the clean control spec (`03_clean_control_audit_log.md` → `APPROVED`, 0 findings).
+- **0 finding-ID drift** across fresh stateless review rounds (`state.jsonl` append-only ledger + deterministic feedback reconstruction, never `--resume`).
+- **Live Docker prompt-injection canary passed in 16.1s** (`codex`, `read-only` sandbox, `--rm`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges:true`) with **0 canary leakage** across `stdout`, `stderr`, and `result.json` and 0 leftover containers.
+- **T2 Docker review benchmark:** `30.23s` wall-clock / ~`30k` total tokens on containerized Codex review.
 
 ## Project Layout
 
 ```text
-F:\Orcestrator
+spec-guard/
 ├── ARCHITECTURE.md               # Approved v3 architecture specification
 ├── AGENTS.md                     # Hard engineering rules for Antigravity / AI agents
+├── LICENSE                       # MIT License
 ├── pyproject.toml                # Package, pytest, ruff, and mypy config
+├── .github/workflows/ci.yml      # Cross-OS (Ubuntu/Windows) × Python 3.11–3.14 CI + gitleaks canary
 ├── src/spec_guard/
 │   ├── models.py                 # Strict schemas (Council 5-field, 6-field projection, LedgerEvent, Tiers)
 │   ├── snapshot.py               # Hardened allowlist Snapshot Builder (symlink/junction/path-escape guard + gitleaks)
