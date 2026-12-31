@@ -1,0 +1,27 @@
+services:
+  reviewer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.reviewer
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /home/reviewer/tmp:rw,noexec,nosuid,size=128m
+    volumes:
+      # Mount only the sanitized disposable snapshot read-only; never mount the host repo or $HOME.
+      - ../.runs/snapshot:/workspace/snapshot:ro
+      - ../.runs/out:/workspace/out:rw
+    environment:
+      HOME: /home/reviewer
+      COUNCIL_GUEST: "1"
+      JURY_GUEST: "1"
+      # Explicitly pass ONLY the single provider credential needed at runtime; never inherit host env.
+    networks:
+      - reviewer_net
+
+networks:
+  reviewer_net:
+    driver: bridge
